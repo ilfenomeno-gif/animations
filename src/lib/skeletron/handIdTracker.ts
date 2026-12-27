@@ -1,12 +1,22 @@
 // src/lib/skeletron/handIdTracker.ts
-type Track = { id: number; wrist: { x: number; y: number; z: number } };
+type Track = {
+  id: number;
+  wrist: { x: number; y: number; z: number };
+  lastSeenMs: number;
+};
 
 export class HandIdTracker {
   private tracks: Track[] = [];
   private nextId = 0;
-  private maxDist = 0.3; // metri
+  // Distanza massima (0.30 m = 30 cm) entro cui associare un polso allo stesso track tra frame consecutivi
+  private maxDist = 0.3;
+  // Scadenza track non più visti (1500 ms) per evitare accumulo di ID fantasma
+  private staleAfterMs = 1500;
 
-  assign(wrists: { x: number; y: number; z: number }[]): number[] {
+  assign(
+    wrists: { x: number; y: number; z: number }[],
+    nowMs = performance.now()
+  ): number[] {
     const assigned: number[] = [];
     const used = new Set<number>();
 
@@ -29,13 +39,19 @@ export class HandIdTracker {
       if (best >= 0 && bestDist < this.maxDist) {
         used.add(best);
         this.tracks[best].wrist = w;
+        this.tracks[best].lastSeenMs = nowMs;
         assigned.push(this.tracks[best].id);
       } else {
-        this.tracks.push({ id: this.nextId, wrist: w });
+        this.tracks.push({ id: this.nextId, wrist: w, lastSeenMs: nowMs });
         assigned.push(this.nextId);
         this.nextId++;
       }
     });
+
+    // Pulizia dei track scaduti
+    this.tracks = this.tracks.filter(
+      (t) => nowMs - t.lastSeenMs <= this.staleAfterMs
+    );
 
     return assigned;
   }

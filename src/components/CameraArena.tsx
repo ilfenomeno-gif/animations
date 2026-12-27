@@ -499,7 +499,7 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
                 const wrists = handRes.worldLandmarks.map(
                   (h: PoseLandmark[]) => h[0]
                 );
-                const handIds = handIdTrackerRef.current.assign(wrists);
+                const handIds = handIdTrackerRef.current.assign(wrists, nowMs);
 
                 handRes.landmarks.forEach(
                   (normLm: PoseLandmark[], hIdx: number) => {
@@ -507,17 +507,34 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
                     const hid = handIds[hIdx];
                     let tracker = fingerTrackersRef.current.get(hid);
                     if (!tracker) {
-                      tracker = new FingerTracker(250);
+                      tracker = new FingerTracker(250, showRegions);
                       fingerTrackersRef.current.set(hid, tracker);
+                    } else {
+                      tracker.setDebug(showRegions);
                     }
                     const fingers = tracker.update(worldLm, normLm, nowMs);
 
-                    // Draw colored fingertips + optional cm/s velocity label
+                    // Draw 10-point motion trails + colored fingertips + optional cm/s velocity label
                     (Object.keys(FINGERTIP) as FingerName[]).forEach((fname) => {
                       const ff = fingers[fname];
+                      const col = FINGER_COLORS[fname];
+
+                      // Motion trail (<= 10 points)
+                      if (ff.trail.length >= 2) {
+                        ctx.beginPath();
+                        ff.trail.forEach((pt, idx) => {
+                          const tx = (facingMode === "user" ? 1 - pt.x : pt.x) * cw;
+                          const ty = pt.y * ch;
+                          if (idx === 0) ctx.moveTo(tx, ty);
+                          else ctx.lineTo(tx, ty);
+                        });
+                        ctx.strokeStyle = `${col}99`;
+                        ctx.lineWidth = 3;
+                        ctx.stroke();
+                      }
+
                       const fx = (facingMode === "user" ? 1 - ff.tipNorm.x : ff.tipNorm.x) * cw;
                       const fy = ff.tipNorm.y * ch;
-                      const col = FINGER_COLORS[fname];
                       ctx.fillStyle = col;
                       ctx.shadowColor = col;
                       ctx.shadowBlur = 12;
