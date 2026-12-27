@@ -27,7 +27,8 @@ import {
   type PowerId,
 } from "@/lib/catalog";
 import { detectGesture, extractWrists, type PoseLandmark } from "@/lib/gestures";
-import { PoseOneEuroSmoother } from "@/lib/oneEuroFilter";
+import { PoseSmoother } from "@/lib/skeletron/oneeuro";
+import { EffectRenderer } from "@/lib/skeletron/effects";
 import { partitionRegions, REGION_COLORS, type RegionId } from "@/lib/skeletron/regions";
 import { FeatureExtractor, handOpenness } from "@/lib/skeletron/features";
 import { GestureEngine, type SkeletronPower } from "@/lib/skeletron/gestures";
@@ -98,9 +99,11 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
   const [fps, setFps] = useState<number>(0);
   const [trackingConfidence, setTrackingConfidence] = useState<number>(0);
   const [burstLabel, setBurstLabel] = useState<string | null>(null);
-  const smootherRef = useRef<PoseOneEuroSmoother>(new PoseOneEuroSmoother());
+  const smootherRef = useRef<PoseSmoother>(new PoseSmoother(33, 60, 1.0, 0.03));
   const extractorRef = useRef<FeatureExtractor>(new FeatureExtractor(300));
   const gestureEngineRef = useRef<GestureEngine>(new GestureEngine());
+  const effectRendererRef = useRef<EffectRenderer>(new EffectRenderer());
+  const lastFrameTimeRef = useRef<number>(0);
   const activePowersRef = useRef<SkeletronPower[]>([]);
   const shockwavesRef = useRef<Array<{ x: number; y: number; r: number; maxR: number; color: string }>>([]);
   const [gateProgress, setGateProgress] = useState(0);
@@ -349,9 +352,13 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
               }
             }
 
-            // 3.5 Skeletron 4-module pipeline (partitionRegions -> FeatureExtractor -> GestureEngine)
+            // 3.5 Skeletron pipeline (PoseSmoother -> partitionRegions -> FeatureExtractor -> GestureEngine -> EffectRenderer)
             const fxColor = activePower?.primaryHex ?? activePlace?.primaryHex ?? "#38bdf8";
             const nowMs = performance.now();
+            const dtSec = lastFrameTimeRef.current
+              ? (nowMs - lastFrameTimeRef.current) / 1000
+              : 0.016;
+            lastFrameTimeRef.current = nowMs;
 
             if (landmarks && landmarks.length >= 33) {
               const regions = partitionRegions(landmarks);
@@ -362,6 +369,7 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
               if (firedPowers.length > 0) {
                 activePowersRef.current.push(...firedPowers);
                 for (const fp of firedPowers) {
+                  effectRendererRef.current.spawnPower(fp, cw, ch, true);
                   const ox = (1 - fp.origin.x) * cw;
                   const oy = fp.origin.y * ch;
                   if (fp.id === "shockwave" || fp.id === "stomp" || fp.id === "portal") {
@@ -385,6 +393,10 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
                   triggerBurst(ox, oy, labelMap[fp.id]);
                 }
               }
+
+              // Update & draw additive EffectRenderer
+              effectRendererRef.current.update(dtSec);
+              effectRendererRef.current.draw(ctx);
 
               // Keep active powers glowing for 500ms after trigger
               activePowersRef.current = activePowersRef.current.filter(
