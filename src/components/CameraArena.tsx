@@ -28,7 +28,9 @@ import {
 } from "@/lib/catalog";
 import { detectGesture, extractWrists, type PoseLandmark } from "@/lib/gestures";
 import { PoseOneEuroSmoother } from "@/lib/oneEuroFilter";
-import { BodyPartitionEngine, BODY_REGIONS } from "@/lib/bodyPartition";
+import { partitionRegions, REGION_COLORS, type RegionId } from "@/lib/skeletron/regions";
+import { FeatureExtractor, handOpenness } from "@/lib/skeletron/features";
+import { GestureEngine, type SkeletronPower } from "@/lib/skeletron/gestures";
 import { useExperience } from "@/store/experience";
 
 interface CameraArenaProps {
@@ -97,7 +99,9 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
   const [trackingConfidence, setTrackingConfidence] = useState<number>(0);
   const [burstLabel, setBurstLabel] = useState<string | null>(null);
   const smootherRef = useRef<PoseOneEuroSmoother>(new PoseOneEuroSmoother());
-  const partitionRef = useRef<BodyPartitionEngine>(new BodyPartitionEngine());
+  const extractorRef = useRef<FeatureExtractor>(new FeatureExtractor(300));
+  const gestureEngineRef = useRef<GestureEngine>(new GestureEngine());
+  const activePowersRef = useRef<SkeletronPower[]>([]);
   const shockwavesRef = useRef<Array<{ x: number; y: number; r: number; maxR: number; color: string }>>([]);
   const [gateProgress, setGateProgress] = useState(0);
   const [simulatingGate, setSimulatingGate] = useState(false);
@@ -345,73 +349,88 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
               }
             }
 
-            // 3.5 Body Partitioning + 6 Power Rules + Visual Region Debug
-            const partition = partitionRef.current.analyze(landmarks, performance.now());
+            // 3.5 Skeletron 4-module pipeline (partitionRegions -> FeatureExtractor -> GestureEngine)
             const fxColor = activePower?.primaryHex ?? activePlace?.primaryHex ?? "#38bdf8";
+            const nowMs = performance.now();
 
-            // Triggered rule-based abilities
-            for (const ab of partition.triggered) {
-              const ox = ab.origin.x * cw;
-              const oy = ab.origin.y * ch;
-              if (ab.id === "shockwave" || ab.id === "stomp") {
-                shockwavesRef.current.push({
-                  x: ox,
-                  y: oy,
-                  r: 18,
-                  maxR: Math.max(cw, ch) * 0.45,
-                  color: fxColor,
-                });
+            if (landmarks && landmarks.length >= 33) {
+              const regions = partitionRegions(landmarks);
+              const openness = handOpenness(landmarks);
+              const features = extractorRef.current.update(regions, nowMs, openness);
+              const firedPowers = gestureEngineRef.current.evaluate(features, landmarks, nowMs);
+
+              if (firedPowers.length > 0) {
+                activePowersRef.current.push(...firedPowers);
+                for (const fp of firedPowers) {
+                  const ox = (1 - fp.origin.x) * cw;
+                  const oy = fp.origin.y * ch;
+                  if (fp.id === "shockwave" || fp.id === "stomp" || fp.id === "portal") {
+                    shockwavesRef.current.push({
+                      x: ox,
+                      y: oy,
+                      r: 20,
+                      maxR: Math.max(cw, ch) * 0.45,
+                      color: fxColor,
+                    });
+                  }
+                  const labelMap: Record<SkeletronPower["id"], string> = {
+                    ray: "Raggio Energetico!",
+                    shield: "Scudo Olografico!",
+                    shockwave: "Onda d'Urto!",
+                    storm: "Tempesta di Particelle!",
+                    portal: "Portale Dimensionale!",
+                    spin: "Rotazione Aura!",
+                    stomp: "Impulso a Terra!",
+                  };
+                  triggerBurst(ox, oy, labelMap[fp.id]);
+                }
               }
-              triggerBurst(ox, oy, ab.label);
-            }
 
-            // Continuous Shield visual when arms are crossed over chest
-            if (partition.shieldActive && partition.regions.torso.centroid) {
-              const tx = partition.regions.torso.centroid.x * cw;
-              const ty = partition.regions.torso.centroid.y * ch;
-              ctx.strokeStyle = fxColor;
-              ctx.lineWidth = 4;
-              ctx.shadowColor = fxColor;
-              ctx.shadowBlur = 24;
-              ctx.beginPath();
-              ctx.arc(tx, ty, 115, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.shadowBlur = 0;
-            }
+              // Keep active powers glowing for 500ms after trigger
+              activePowersRef.current = activePowersRef.current.filter(
+                (p) => nowMs - p.startedAt < 500
+              );
 
-            // Continuous Storm visual when both hands are raised
-            if (partition.stormActive) {
-              for (let s = 0; s < 6; s++) {
-                particlesRef.current.push({
-                  x: Math.random() * cw,
-                  y: Math.random() * ch * 0.35,
-                  vx: (Math.random() - 0.5) * 6,
-                  vy: 3 + Math.random() * 5,
-                  life: 1,
-                  maxLife: 34,
-                  size: 4 + Math.random() * 6,
-                  color: fxColor,
-                });
-              }
-            }
-
-            // Visual Debug: draw 10 colored semantic body regions with labels
-            if (showRegions && landmarks) {
-              ctx.font = "bold 11px ui-monospace, monospace";
-              for (const def of BODY_REGIONS) {
-                const reg = partition.regions[def.id];
-                if (!reg.visible || !reg.centroid) continue;
-                const rx = reg.centroid.x * cw;
-                const ry = reg.centroid.y * ch;
-                ctx.fillStyle = `${reg.color}33`;
-                ctx.strokeStyle = reg.color;
-                ctx.lineWidth = 2;
+              for (const p of activePowersRef.current) {
+                const px = (1 - p.origin.x) * cw;
+                const py = p.origin.y * ch;
+                const r = 45 + p.intensity * 130;
+                const g = ctx.createRadialGradient(px, py, 0, px, py, r);
+                const rgb = {
+                  ray: "0,255,255",
+                  shield: "0,200,255",
+                  shockwave: "255,140,0",
+                  storm: "180,0,255",
+                  portal: "0,255,120",
+                  spin: "255,255,0",
+                  stomp: "255,0,0",
+                }[p.id];
+                g.addColorStop(0, `rgba(${rgb},${0.85 * p.intensity})`);
+                g.addColorStop(1, `rgba(${rgb},0)`);
+                ctx.fillStyle = g;
                 ctx.beginPath();
-                ctx.arc(rx, ry, 22, 0, Math.PI * 2);
+                ctx.arc(px, py, r, 0, Math.PI * 2);
                 ctx.fill();
-                ctx.stroke();
-                ctx.fillStyle = "#ffffff";
-                ctx.fillText(reg.label, rx - 24, ry - 26);
+              }
+
+              // Visual Debug: draw all 12 semantic body regions with labels
+              if (showRegions) {
+                ctx.font = "bold 11px ui-monospace, monospace";
+                (Object.keys(regions) as RegionId[]).forEach((rid) => {
+                  const reg = regions[rid];
+                  const rx = (1 - reg.center.x) * cw;
+                  const ry = reg.center.y * ch;
+                  const col = REGION_COLORS[rid];
+                  ctx.fillStyle = `${col}33`;
+                  ctx.strokeStyle = col;
+                  ctx.lineWidth = 2;
+                  ctx.beginPath();
+                  ctx.arc(rx, ry, 20, 0, Math.PI * 2);
+                  ctx.fill();
+                  ctx.stroke();
+                  ctx.fillStyle = "#ffffff";
+                  ctx.fillText(rid, rx - 18, ry - 24);
+                });
               }
             }
 
