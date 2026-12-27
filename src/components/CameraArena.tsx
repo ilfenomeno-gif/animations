@@ -28,6 +28,7 @@ import {
 } from "@/lib/catalog";
 import { detectGesture, extractWrists, type PoseLandmark } from "@/lib/gestures";
 import { PoseOneEuroSmoother } from "@/lib/oneEuroFilter";
+import { BodyPartitionEngine, BODY_REGIONS } from "@/lib/bodyPartition";
 import { useExperience } from "@/store/experience";
 
 interface CameraArenaProps {
@@ -89,12 +90,15 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
   const [camStatus, setCamStatus] = useState<"init" | "active" | "error">("init");
   const [camError, setCamError] = useState<string | null>(null);
   const [showSkeleton, setShowSkeleton] = useState(true);
+  const [showRegions, setShowRegions] = useState(false);
   const [smoothingEnabled, setSmoothingEnabled] = useState(true);
   const [panelOpen, setPanelOpen] = useState(true);
   const [fps, setFps] = useState<number>(0);
   const [trackingConfidence, setTrackingConfidence] = useState<number>(0);
   const [burstLabel, setBurstLabel] = useState<string | null>(null);
   const smootherRef = useRef<PoseOneEuroSmoother>(new PoseOneEuroSmoother());
+  const partitionRef = useRef<BodyPartitionEngine>(new BodyPartitionEngine());
+  const shockwavesRef = useRef<Array<{ x: number; y: number; r: number; maxR: number; color: string }>>([]);
   const [gateProgress, setGateProgress] = useState(0);
   const [simulatingGate, setSimulatingGate] = useState(false);
 
@@ -341,6 +345,94 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
               }
             }
 
+            // 3.5 Body Partitioning + 6 Power Rules + Visual Region Debug
+            const partition = partitionRef.current.analyze(landmarks, performance.now());
+            const fxColor = activePower?.primaryHex ?? activePlace?.primaryHex ?? "#38bdf8";
+
+            // Triggered rule-based abilities
+            for (const ab of partition.triggered) {
+              const ox = ab.origin.x * cw;
+              const oy = ab.origin.y * ch;
+              if (ab.id === "shockwave" || ab.id === "stomp") {
+                shockwavesRef.current.push({
+                  x: ox,
+                  y: oy,
+                  r: 18,
+                  maxR: Math.max(cw, ch) * 0.45,
+                  color: fxColor,
+                });
+              }
+              triggerBurst(ox, oy, ab.label);
+            }
+
+            // Continuous Shield visual when arms are crossed over chest
+            if (partition.shieldActive && partition.regions.torso.centroid) {
+              const tx = partition.regions.torso.centroid.x * cw;
+              const ty = partition.regions.torso.centroid.y * ch;
+              ctx.strokeStyle = fxColor;
+              ctx.lineWidth = 4;
+              ctx.shadowColor = fxColor;
+              ctx.shadowBlur = 24;
+              ctx.beginPath();
+              ctx.arc(tx, ty, 115, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.shadowBlur = 0;
+            }
+
+            // Continuous Storm visual when both hands are raised
+            if (partition.stormActive) {
+              for (let s = 0; s < 6; s++) {
+                particlesRef.current.push({
+                  x: Math.random() * cw,
+                  y: Math.random() * ch * 0.35,
+                  vx: (Math.random() - 0.5) * 6,
+                  vy: 3 + Math.random() * 5,
+                  life: 1,
+                  maxLife: 34,
+                  size: 4 + Math.random() * 6,
+                  color: fxColor,
+                });
+              }
+            }
+
+            // Visual Debug: draw 10 colored semantic body regions with labels
+            if (showRegions && landmarks) {
+              ctx.font = "bold 11px ui-monospace, monospace";
+              for (const def of BODY_REGIONS) {
+                const reg = partition.regions[def.id];
+                if (!reg.visible || !reg.centroid) continue;
+                const rx = reg.centroid.x * cw;
+                const ry = reg.centroid.y * ch;
+                ctx.fillStyle = `${reg.color}33`;
+                ctx.strokeStyle = reg.color;
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(rx, ry, 22, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = "#ffffff";
+                ctx.fillText(reg.label, rx - 24, ry - 26);
+              }
+            }
+
+            // Update & draw expanding shockwave rings
+            const nextWaves: typeof shockwavesRef.current = [];
+            for (const wv of shockwavesRef.current) {
+              wv.r += 14;
+              const alpha = Math.max(0, 1 - wv.r / wv.maxR);
+              if (alpha > 0.03) {
+                ctx.globalAlpha = alpha;
+                ctx.strokeStyle = wv.color;
+                ctx.lineWidth = 5 * alpha + 1;
+                ctx.beginPath();
+                ctx.arc(wv.x, wv.y, wv.r, 0, Math.PI * 2);
+                ctx.stroke();
+                nextWaves.push(wv);
+              }
+            }
+            ctx.globalAlpha = 1;
+            shockwavesRef.current = nextWaves;
+
             // 4. Power Abilities VFX attached to tracked wrists (or pointer fallback)
             const effPower = activePower;
             if (effPower) {
@@ -468,6 +560,7 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
     activePower,
     activePlace,
     showSkeleton,
+    showRegions,
     smoothingEnabled,
     simulatingGate,
     isPlaceUnlocked,
@@ -553,6 +646,19 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
           >
             {showSkeleton ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
             Scheletro
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowRegions((r) => !r)}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs backdrop-blur-md transition ${
+              showRegions
+                ? "border-cyan-400/70 bg-cyan-500/25 text-cyan-100"
+                : "border-white/15 bg-black/60 text-slate-200 hover:bg-black/80"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Debug Regioni
           </button>
         </div>
 
