@@ -33,6 +33,9 @@ import { EffectRenderer } from "@/lib/skeletron/effects";
 import { partitionRegions, REGION_COLORS, type RegionId } from "@/lib/skeletron/regions";
 import { FeatureExtractor, handOpenness } from "@/lib/skeletron/features";
 import { GestureEngine, type SkeletronPower } from "@/lib/skeletron/gestures";
+import { FINGER_COLORS, FINGERTIP, type FingerName } from "@/lib/skeletron/handLandmarks";
+import { FingerTracker } from "@/lib/skeletron/fingerTracker";
+import { HandIdTracker } from "@/lib/skeletron/handIdTracker";
 import { useExperience } from "@/store/experience";
 
 interface CameraArenaProps {
@@ -112,6 +115,9 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
   const extractorRef = useRef<FeatureExtractor>(new FeatureExtractor(300));
   const gestureEngineRef = useRef<GestureEngine>(new GestureEngine());
   const effectRendererRef = useRef<EffectRenderer>(new EffectRenderer());
+  const handIdTrackerRef = useRef<HandIdTracker>(new HandIdTracker());
+  const fingerTrackersRef = useRef<Map<number, FingerTracker>>(new Map());
+  const lastFingerGestureRef = useRef<number>(0);
   const lastFrameTimeRef = useRef<number>(0);
   const activePowersRef = useRef<SkeletronPower[]>([]);
   const shockwavesRef = useRef<Array<{ x: number; y: number; r: number; maxR: number; color: string }>>([]);
@@ -186,6 +192,8 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
     let stream: MediaStream | null = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let landmarker: any = null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let handLandmarker: any = null;
     let rafId: number | null = null;
 
     async function init() {
@@ -242,6 +250,23 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
             minPoseDetectionConfidence: 0.6,
             minTrackingConfidence: 0.6,
           });
+
+          try {
+            handLandmarker = await vision.HandLandmarker.createFromOptions(fileset, {
+              baseOptions: {
+                modelAssetPath:
+                  "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                delegate: "GPU",
+              },
+              runningMode: "VIDEO",
+              numHands: 2,
+              minHandDetectionConfidence: 0.55,
+              minTrackingConfidence: 0.55,
+            });
+          } catch {
+            // HandLandmarker optional fallback if GPU memory is constrained
+            handLandmarker = null;
+          }
         }
       } catch {
         if (!cancelled) {
@@ -254,11 +279,13 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
 
       let lastVideoTime = -1;
       let frameCount = 0;
+      let totalFrames = 0;
       let fpsWindowStart = performance.now();
 
       const renderFrame = () => {
         if (cancelled) return;
         frameCount += 1;
+        totalFrames += 1;
         const nowFps = performance.now();
         if (nowFps - fpsWindowStart >= 500) {
           setFps(Math.round((frameCount * 1000) / (nowFps - fpsWindowStart)));
@@ -465,6 +492,93 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
               }
             }
 
+            // 3.6 Per-Finger 3D Hand Tracking (HandLandmarker every 2nd frame for mobile/desktop FPS)
+            if (video && video.readyState >= 2 && handLandmarker && totalFrames % 2 === 0) {
+              const handRes = handLandmarker.detectForVideo(video, nowMs);
+              if (handRes?.landmarks?.length && handRes?.worldLandmarks?.length) {
+                const wrists = handRes.worldLandmarks.map(
+                  (h: PoseLandmark[]) => h[0]
+                );
+                const handIds = handIdTrackerRef.current.assign(wrists);
+
+                handRes.landmarks.forEach(
+                  (normLm: PoseLandmark[], hIdx: number) => {
+                    const worldLm: PoseLandmark[] = handRes.worldLandmarks[hIdx];
+                    const hid = handIds[hIdx];
+                    let tracker = fingerTrackersRef.current.get(hid);
+                    if (!tracker) {
+                      tracker = new FingerTracker(250);
+                      fingerTrackersRef.current.set(hid, tracker);
+                    }
+                    const fingers = tracker.update(worldLm, normLm, nowMs);
+
+                    // Draw colored fingertips + optional cm/s velocity label
+                    (Object.keys(FINGERTIP) as FingerName[]).forEach((fname) => {
+                      const ff = fingers[fname];
+                      const fx = (facingMode === "user" ? 1 - ff.tipNorm.x : ff.tipNorm.x) * cw;
+                      const fy = ff.tipNorm.y * ch;
+                      const col = FINGER_COLORS[fname];
+                      ctx.fillStyle = col;
+                      ctx.shadowColor = col;
+                      ctx.shadowBlur = 12;
+                      ctx.beginPath();
+                      ctx.arc(fx, fy, 6 + Math.min(8, ff.velocity * 4), 0, Math.PI * 2);
+                      ctx.fill();
+                      ctx.shadowBlur = 0;
+
+                      if (showRegions) {
+                        ctx.font = "10px ui-monospace, monospace";
+                        ctx.fillStyle = "#ffffff";
+                        ctx.fillText(
+                          `${fname} ${Math.round(ff.velocity * 100)}cm/s`,
+                          fx + 8,
+                          fy - 6
+                        );
+                      }
+                    });
+
+                    // Per-finger gestures with cooldown
+                    if (nowMs - lastFingerGestureRef.current > 700) {
+                      const tTip = fingers.thumb.tip;
+                      const iTip = fingers.index.tip;
+                      const pinchDist = Math.hypot(
+                        tTip.x - iTip.x,
+                        tTip.y - iTip.y,
+                        tTip.z - iTip.z
+                      );
+                      const onlyIndex =
+                        fingers.index.flexion < 28 &&
+                        fingers.middle.flexion > 85 &&
+                        fingers.ring.flexion > 85 &&
+                        fingers.pinky.flexion > 85;
+                      const fist =
+                        fingers.index.flexion > 85 &&
+                        fingers.middle.flexion > 85 &&
+                        fingers.ring.flexion > 85 &&
+                        fingers.pinky.flexion > 85;
+
+                      if (pinchDist < 0.035) {
+                        lastFingerGestureRef.current = nowMs;
+                        const px = (facingMode === "user" ? 1 - fingers.index.tipNorm.x : fingers.index.tipNorm.x) * cw;
+                        const py = fingers.index.tipNorm.y * ch;
+                        triggerBurst(px, py, "Pinch Spaziale!");
+                      } else if (onlyIndex && fingers.index.velocity > 0.45) {
+                        lastFingerGestureRef.current = nowMs;
+                        const px = (facingMode === "user" ? 1 - fingers.index.tipNorm.x : fingers.index.tipNorm.x) * cw;
+                        const py = fingers.index.tipNorm.y * ch;
+                        triggerBurst(px, py, "Raggio Indice!");
+                      } else if (fist) {
+                        lastFingerGestureRef.current = nowMs;
+                        const px = (facingMode === "user" ? 1 - normLm[0].x : normLm[0].x) * cw;
+                        const py = normLm[0].y * ch;
+                        triggerBurst(px, py, "Carica Pugno!");
+                      }
+                    }
+                  }
+                );
+              }
+            }
+
             // Update & draw expanding shockwave rings
             const nextWaves: typeof shockwavesRef.current = [];
             for (const wv of shockwavesRef.current) {
@@ -604,6 +718,9 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
       if (stream) stream.getTracks().forEach((t) => t.stop());
       if (landmarker && typeof landmarker.close === "function") {
         landmarker.close();
+      }
+      if (handLandmarker && typeof handLandmarker.close === "function") {
+        handLandmarker.close();
       }
     };
   }, [
