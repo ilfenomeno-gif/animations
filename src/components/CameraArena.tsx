@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   Menu,
   X,
+  SwitchCamera,
 } from "lucide-react";
 import {
   PLACES,
@@ -95,8 +96,16 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [showRegions, setShowRegions] = useState(false);
   const [smoothingEnabled, setSmoothingEnabled] = useState(true);
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
+  const [panelOpen, setPanelOpen] = useState(false);
   const [fps, setFps] = useState<number>(0);
+
+  // Open right panel by default only on desktop (>= 768px)
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.innerWidth >= 768) {
+      setPanelOpen(true);
+    }
+  }, []);
   const [trackingConfidence, setTrackingConfidence] = useState<number>(0);
   const [burstLabel, setBurstLabel] = useState<string | null>(null);
   const smootherRef = useRef<PoseSmoother>(new PoseSmoother(33, 60, 1.0, 0.03));
@@ -188,15 +197,25 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
           setCamStatus("error");
           setCamError("Webcam non supportata in questo browser.");
         } else {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-              frameRate: { ideal: 60, min: 30 },
-              facingMode: "user",
-            },
-            audio: false,
-          });
+          const isMobile =
+            typeof window !== "undefined" && window.innerWidth < 768;
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                width: { ideal: isMobile ? 640 : 1280 },
+                height: { ideal: isMobile ? 480 : 720 },
+                frameRate: { ideal: isMobile ? 30 : 60, min: 20 },
+                facingMode,
+              },
+              audio: false,
+            });
+          } catch {
+            // Fallback for mobile browsers with strict constraint handling
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode },
+              audio: false,
+            });
+          }
           if (cancelled) {
             stream.getTracks().forEach((t) => t.stop());
             return;
@@ -593,6 +612,7 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
     showSkeleton,
     showRegions,
     smoothingEnabled,
+    facingMode,
     simulatingGate,
     isPlaceUnlocked,
     completeTeleport,
@@ -624,7 +644,7 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex bg-[#04060d] text-slate-100"
+      className="fixed inset-0 z-50 flex h-[100dvh] w-full touch-none bg-[#04060d] text-slate-100"
       onMouseMove={(e) => {
         const rect = e.currentTarget.getBoundingClientRect();
         pointerRef.current = {
@@ -632,14 +652,35 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
           y: e.clientY - rect.top,
         };
       }}
+      onTouchStart={(e) => {
+        const touch = e.touches[0];
+        if (!touch) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        pointerRef.current = {
+          x: touch.clientX - rect.left,
+          y: touch.clientY - rect.top,
+        };
+      }}
+      onTouchMove={(e) => {
+        const touch = e.touches[0];
+        if (!touch) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        pointerRef.current = {
+          x: touch.clientX - rect.left,
+          y: touch.clientY - rect.top,
+        };
+      }}
     >
       {/* FULL-SCREEN CAMERA STAGE */}
       <div className="relative flex-1 overflow-hidden bg-black">
         <video
           ref={videoRef}
+          autoPlay
           muted
           playsInline
-          className="h-full w-full -scale-x-100 object-cover"
+          className={`h-full w-full object-cover ${
+            facingMode === "user" ? "-scale-x-100" : ""
+          }`}
         />
 
         {/* Full-screen VFX + Skeleton Canvas */}
@@ -649,14 +690,29 @@ export function CameraArena({ power, place, mode }: CameraArenaProps) {
         />
 
         {/* Top-left minimal back + status HUD */}
-        <div className="absolute left-5 top-5 z-20 flex flex-wrap items-center gap-3">
+        <div className="absolute left-3 top-4 z-20 flex max-w-[calc(100%-5rem)] flex-wrap items-center gap-2 sm:left-5 sm:top-5 sm:gap-3">
           <Link
             href={mode === "ambiente" ? "/ambiente" : mode === "entrambi" ? "/entrambi" : "/potere"}
-            className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/60 px-4 py-2 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/80"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/80 sm:px-4 sm:py-2"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Torna al Menu
+            <span className="hidden sm:inline">Torna al Menu</span>
+            <span className="sm:hidden">Menu</span>
           </Link>
+
+          <button
+            type="button"
+            onClick={() =>
+              setFacingMode((m) => (m === "user" ? "environment" : "user"))
+            }
+            aria-label="Cambia fotocamera frontale/posteriore"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-3 py-1.5 text-xs text-slate-200 backdrop-blur-md transition hover:bg-black/80 sm:px-3.5 sm:py-2"
+          >
+            <SwitchCamera className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">
+              {facingMode === "user" ? "Frontale" : "Posteriore"}
+            </span>
+          </button>
 
           <div
             className="inline-flex items-center gap-2 rounded-full border bg-black/60 px-3.5 py-2 text-xs font-medium backdrop-blur-md"
